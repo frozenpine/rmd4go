@@ -323,7 +323,8 @@ func CheckRtn(rtn C.int) error {
 }
 
 type CFtdcMdApi struct {
-	apiPtr *C.CFtdcMdApiExt
+	apiPtr     *C.CFtdcMdApiExt
+	apiVersion string
 
 	lib unsafe.Pointer
 
@@ -332,11 +333,6 @@ type CFtdcMdApi struct {
 
 	reqID atomic.Int32
 }
-
-const (
-	CREATE_RMD_API_WIN   = "?CreateFtdcMdApi@CFtdcMdApi@@SAPEAV1@PEBD00_N@Z"
-	CREATE_RMD_API_LINUX = "_ZN10CFtdcMdApi15CreateFtdcMdApiEPKcS1_S1_b"
-)
 
 var (
 	errLibOpenFialed     = errors.New("lib open failed")
@@ -377,65 +373,73 @@ func CreateFtdcMdApi(
 
 	slog.Info("rmd api lib opened", slog.String("lib", libPath))
 
-	var creatorName *C.char
+	creatorName := C.CString(CREATE_RMD_API)
+	versionName := C.CString(GET_RMD_API_VERSION)
 
-	switch runtime.GOOS {
-	case "linux":
-		creatorName = C.CString(CREATE_RMD_API_LINUX)
-	case "windows":
-		creatorName = C.CString(CREATE_RMD_API_WIN)
-	default:
-		return nil, errors.New("unsupported platform")
-	}
 	defer C.free(unsafe.Pointer(creatorName))
+	defer C.free(unsafe.Pointer(versionName))
 
-	if creator := C.dlsym(
-		lib, creatorName,
-	); creator == nil {
+	creator := C.dlsym(lib, creatorName)
+	if creator == nil {
 		msg := C.dlerror()
 
 		err = fmt.Errorf(
 			"%w: %s", errLibSymbolNotFound, C.GoString(msg),
 		)
 		return
+	}
+
+	slog.Info(
+		"rmd api instance creator found, try to create api instance",
+	)
+
+	pszFrontAddr := C.CString(frontAddr)
+	pszFlowPath := C.CString(flowPath)
+	pszUserApiType := C.CString(userApiType)
+	defer func() {
+		C.free(unsafe.Pointer(pszFrontAddr))
+		C.free(unsafe.Pointer(pszFlowPath))
+		C.free(unsafe.Pointer(pszUserApiType))
+	}()
+
+	if instance := C.CallCreateFtdcMdApi(
+		C.CreateFtdcMdApi(creator),
+		pszFrontAddr, pszFlowPath, pszUserApiType,
+		C.bool(needHisTick),
+	); instance == nil {
+		return nil, errors.New("create rmd api failed")
 	} else {
-		slog.Info(
-			"rmd api instance creator found, try to create api instance",
-		)
-
-		pszFrontAddr := C.CString(frontAddr)
-		pszFlowPath := C.CString(flowPath)
-		pszUserApiType := C.CString(userApiType)
-		defer func() {
-			C.free(unsafe.Pointer(pszFrontAddr))
-			C.free(unsafe.Pointer(pszFlowPath))
-			C.free(unsafe.Pointer(pszUserApiType))
-		}()
-
-		if instance := C.CallCreateFtdcMdApi(
-			C.CreateFtdcMdApi(creator),
-			pszFrontAddr, pszFlowPath, pszUserApiType,
-			C.bool(needHisTick),
-		); instance == nil {
-			return nil, errors.New("create rmd api failed")
-		} else {
-			api = &CFtdcMdApi{
-				apiPtr: (*C.CFtdcMdApiExt)(instance),
-				lib:    lib,
-			}
-
-			runtime.SetFinalizer(api, func(ins *CFtdcMdApi) {
-				ins.Release()
-				ins.spiPtr.pinner.Unpin()
-				ins.spiPtr = nil
-
-				C.dlclose(ins.lib)
-			})
+		api = &CFtdcMdApi{
+			apiPtr:     (*C.CFtdcMdApiExt)(instance),
+			apiVersion: "unknown",
+			lib:        lib,
 		}
+
+		if ver := C.dlsym(lib, versionName); ver == nil {
+			msg := C.dlerror()
+
+			slog.Error(
+				"get api version func failed",
+				slog.String("error", C.GoString(msg)),
+			)
+		} else {
+			verStr := C.CallGetFtdcMdApiVersion(C.GetFtdcMdApiVersion(ver))
+			api.apiVersion = C.GoString(verStr)
+		}
+
+		runtime.SetFinalizer(api, func(ins *CFtdcMdApi) {
+			ins.Release()
+			ins.spiPtr.pinner.Unpin()
+			ins.spiPtr = nil
+
+			C.dlclose(ins.lib)
+		})
 	}
 
 	return
 }
+
+func (api *CFtdcMdApi) GetVersion() string { return api.apiVersion }
 
 func (api *CFtdcMdApi) Release() {
 	slog.Log(

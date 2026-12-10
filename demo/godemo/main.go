@@ -318,6 +318,8 @@ func main() {
 	if err != nil {
 		slog.Error("create api instance failed", slog.Any("error", err))
 		os.Exit(1)
+	} else {
+		slog.Info("rmd api created", slog.String("version", api.GetVersion()))
 	}
 	defer api.Release()
 
